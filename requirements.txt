@@ -1,0 +1,9 @@
+huggingface-hub>=0.34,<1
+fsspec[http]>=2024.6.1
+filelock>=3.13
+numpy>=1.26
+av>=14
+torch>=2.6
+torchvision>=0.21
+transformers==4.57.1
+accelerate>=1.2

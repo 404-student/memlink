@@ -1,0 +1,12 @@
+results/
+进度条.md
+/data/
+/cache/
+/videos/
+/data_prepare/meminstream/videos/
+/meminstream-annotations.json
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
