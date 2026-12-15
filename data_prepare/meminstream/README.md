@@ -30,19 +30,22 @@ Contextual Memory).
 
 ## Rebuild the video directory
 
-Standalone (recommended) — needs only three pip packages:
+Run from the repository root. For the standalone downloader:
 
 ```bash
-pip install "huggingface_hub>=0.34" "fsspec[http]" aiohttp
-python download.py --out videos --workers 6     # ~27 GiB, only the listed files
+mkdir -p data/MemInStream-630
+python -m pip install "huggingface-hub>=0.34,<1" "fsspec[http]>=2024.6.1" aiohttp
+cp data_prepare/meminstream/annotations.json data/MemInStream-630/annotations.json
+HF_ENDPOINT=https://hf-mirror.com HF_HUB_DISABLE_IMPLICIT_TOKEN=1 python data_prepare/meminstream/download.py --out data/MemInStream-630/videos --workers 6
 ```
 
 `download.py` reads `manifest.csv`, opens the ten published ZIPs over HTTP range reads,
 extracts only the 623 listed videos and verifies size + sha256. Re-running resumes: files
 already present with the right size are skipped.
 
-If you use the original code instead (`bash prepare.sh`), it needs `scripts/` and `src/` from
-the MemLinkBench zip plus `requirements.txt`.
+Alternatively, install the repository requirements and run
+`bash data_prepare/meminstream/prepare.sh`. Both methods write to `data/MemInStream-630/`.
+To check the videos again, run `python data_prepare/meminstream/verify.py`.
 
 Speed reference: one stream ~6.6 MB/s (~70 min), six parallel streams ~20 MB/s (~25 min).
 

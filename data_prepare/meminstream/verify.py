@@ -3,9 +3,11 @@
 import csv, hashlib, sys
 from pathlib import Path
 
-root = Path(__file__).parent / 'data/MemInStream-630/videos'
+root = Path(__file__).resolve().parents[2] / 'data/MemInStream-630/videos'
 bad = missing = ok = 0
-for row in csv.DictReader(open(Path(__file__).parent/'manifest.csv')):
+with Path(__file__).with_name('manifest.csv').open(newline='', encoding='utf-8') as manifest:
+    rows = list(csv.DictReader(manifest))
+for row in rows:
     p = root/row['video']
     if not p.is_file():
         missing += 1

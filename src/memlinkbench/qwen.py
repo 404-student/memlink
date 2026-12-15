@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import cached_property
 from pathlib import Path
 
@@ -103,6 +103,9 @@ class QwenBaseline:
         *,
         clips: Sequence[tuple[str, SampledVideo]] = (),
         max_new_tokens: int | None = None,
+        include_video_times: bool = True,
+        stop_when: Callable[[str], bool] | None = None,
+        generation_stats: dict[str, int] | None = None,
     ) -> str:
         """Generate from the prompt and up to two already-sampled, labeled clips."""
         if not isinstance(prompt, str) or not prompt.strip():
@@ -117,25 +120,28 @@ class QwenBaseline:
         content = []
         videos = []
         for label, clip in clips:
-            scope = (
-                f"{label}\n"
-                f"Original-video interval: [{clip.start:.3f}s, {clip.end:.3f}s). "
-                f"Video timestamps are clip-local. Add {self._timestamp_offset(clip):.3f}s for original-video time.\n"
-            )
+            scope = f"{label}\n"
+            if include_video_times:
+                scope += (
+                    f"Original-video interval: [{clip.start:.3f}s, {clip.end:.3f}s). "
+                    f"Video timestamps are clip-local. Add {self._timestamp_offset(clip):.3f}s for original-video time.\n"
+                )
             content.extend((
                 {"type": "text", "text": scope},
                 {"type": "video", "video": "sampled-clip"},
             ))
             videos.append(clip)
         content.append({"type": "text", "text": f"\n\n{prompt}" if videos else prompt})
-        return self._generate(content, videos, max_new_tokens)
+        return self._generate(content, videos, max_new_tokens, stop_when=stop_when, generation_stats=generation_stats)
 
     def _timestamp_offset(self, clip: SampledVideo) -> float:
         # Qwen2.5 counts from the first retained frame at the sampling cadence.
         return clip.start + clip.indices[0] / clip.fps if self._qwen25 else clip.start
 
     def _generate(
-        self, content: list[dict[str, str]], clips: Sequence[SampledVideo], max_new_tokens: int
+        self, content: list[dict[str, str]], clips: Sequence[SampledVideo], max_new_tokens: int,
+        *, stop_when: Callable[[str], bool] | None = None,
+        generation_stats: dict[str, int] | None = None,
     ) -> str:
         import torch
 
@@ -185,6 +191,25 @@ class QwenBaseline:
             if isinstance(context_limit, int) and 0 < context_limit < total_tokens:
                 raise ValueError(f"Input and generation exceed the checkpoint's {context_limit}-token context.")
 
+        generation_kwargs = {}
+        if stop_when is not None:
+            from transformers import StoppingCriteria, StoppingCriteriaList
+
+            class CheckGeneratedText(StoppingCriteria):
+                def __call__(self, input_ids, scores, **kwargs):
+                    # This backend generates one sequence. Check periodically to avoid decoding
+                    # and synchronizing the GPU for every token. Never inspect prompt tokens.
+                    length = input_ids.shape[1] - prompt_tokens
+                    if length < 32 or length % 16:
+                        return False
+                    generated = processor.batch_decode(
+                        input_ids[:, prompt_tokens:], skip_special_tokens=True,
+                        clean_up_tokenization_spaces=False,
+                    )[0]
+                    return stop_when(generated)
+
+            generation_kwargs["stopping_criteria"] = StoppingCriteriaList([CheckGeneratedText()])
+
         with torch.inference_mode():
             output = model.generate(
                 **inputs.to(model.device),
@@ -192,7 +217,10 @@ class QwenBaseline:
                 num_beams=1,
                 max_new_tokens=max_new_tokens,
                 return_dict_in_generate=False,
+                **generation_kwargs,
             )
+        if generation_stats is not None:
+            generation_stats["generated_tokens"] = output.shape[1] - prompt_tokens
         return processor.batch_decode(
             output[:, prompt_tokens:],
             skip_special_tokens=True,

@@ -17,6 +17,10 @@ if TYPE_CHECKING:
 _MAX_PIXELS = 153_664
 
 
+class EmptyVideoWindow(ValueError):
+    """No frames in this interval, e.g. a final window starting exactly at EOF."""
+
+
 @dataclass
 class SampledVideo:
     frames: ndarray  # uint8 RGB, (time, height, width, channels)
@@ -124,7 +128,7 @@ def _sample_window(
             video_start = origin if stream_start is None else stream_start
             end = min(end, video_start + stream.duration * time_base - origin)
         if end <= start:
-            raise ValueError(f"No video frames {window} of {path}")
+            raise EmptyVideoWindow(f"No video frames {window} of {path}")
 
         interval = Fraction(1) if prefix_frames is None else max(time_base, end / prefix_frames)
         if start > 0 and (stream_start is None or origin + start > stream_start):
@@ -160,7 +164,7 @@ def _sample_window(
             timestamps.append(float(timestamp))
 
     if not frames:
-        raise ValueError(f"No timestamped frames {window} of {path}")
+        raise EmptyVideoWindow(f"No timestamped frames {window} of {path}")
     return SampledVideo(
         frames=np.stack(frames),
         start=float(start),

@@ -12,6 +12,8 @@ python -m pip install -r requirements.txt
 
 ## 1. 准备 MemInStream 子集
 
+复现固定的 [630 题子集](data_prepare/meminstream/README.md) 时，按链接中的步骤下载并校验 623 个视频，评测时指定 `--dataset-dir data/MemInStream-630`。下方命令默认准备两个类别的全部题目。
+
 ```bash
 python -m scripts.prepare_meminstream
 ```
@@ -77,20 +79,58 @@ python -m scripts.evaluate_meminstream --model qwen2.5-vl-7b --baseline linked-m
 
 `--memory-max-new-tokens` 默认是 256，控制单段记忆的生成预算。`--max-new-tokens` 仍控制最终答案。两种基线复用相同的评分流程。`predictions.jsonl` 中的 `memories` 保存答题时实际用到的记忆，`links` 保存关联更新所选的两条记忆的索引和相似度，索引从 0 开始。
 
-## 4. 运行连续记忆方法
+## 4. 连续记忆里程碑版本（timed-events-v1）
+
+使用与其他基线相同的评测环境，仅加载一个 Qwen-VL 检查点。已取消独立的 Observation Parser。以下命令在仓库根目录运行，使用已准备好的 MemInStream-630 数据，不加 `--limit` 即评测全部入选题目。
 
 ```bash
-python -m scripts.evaluate_meminstream --model qwen2.5-vl-7b --baseline continuous-memory
-python -m scripts.evaluate_meminstream --model qwen3-vl-8b --baseline continuous-memory
+python -u -m scripts.evaluate_meminstream \
+  --model qwen3-vl-8b --baseline continuous-memory \
+  --dataset-dir data/MemInStream-630 --device cuda:0 \
+  --window-cache-dir cache/qwen3-timed-events-v1 \
+  --output-dir results/qwen3-timed-events-630
 ```
 
-每题从空记忆开始，沿用 1 FPS、63 秒分段和 3 秒重叠，末段截断到提问时刻。
+服务器使用本地权重时可加 `--model-path /path/to/Qwen3-VL-8B-Instruct`。评测前可以用 `--limit 3 --save-debug` 和**另一个输出目录**试跑，正式运行可复用同一缓存。所有基线通过同一个 `make_prompt()` 构造题目和选项，允许回答多个字母，并按答案集合完全匹配评分。
 
-1. **抽取线索。** 模型读取当前片段和原视频时间戳，返回人物、物体、动作和文字的结构化观察。程序把证据帧号转换成原视频时间。
-2. **取回前情。** 程序带入未完成任务和重叠区日志，按可见名称或编号精确匹配、TF-IDF 余弦相似度的顺序检索历史，并补充相关的待确认记录。
-3. **提出更新。** 模型读取当前片段、观察和取回的记忆，给出实体对齐、事件解释、状态更新及对旧歧义的修订。
-4. **写回和作答。** 程序校验引用，分配稳定 ID，复用重叠区旧日志，并追加新证据、状态变化和修订。到提问时，模型只用状态表、事件日志和题目作答。
+### 事件提取与关联
 
-`--history-top-k` 默认取 6 条历史匹配，未完成任务、重叠区、相关待确认项和引用的证据另行补充。`--memory-max-new-tokens` 在此模式下默认是 1024，分别用于抽取和对齐调用。结构化输出校验失败时重试一次。再次失败时，保留已有记忆和已校验的本段观察，并将未对齐的实体登记为待确认。
+1. **时间窗口。** 每题从空记忆开始，按 1 FPS 读取互不重叠的 30 秒窗口，末窗截到提问时刻。例如第 62.25 秒提问时，窗口为 `[0,30)`、`[30,60)`、`[60,62.25)`。每个未缓存窗口只调用一次视觉模型。程序把可用的局部采样秒数按 5 秒分组提供，不重复读取视频。
+2. **细节。** 模型按时间写短句，把动作、物体、去向、品牌和可见文字放在一起。屏幕操作保留数值、公式、选项和修订前后的差异。时间由模型估计，程序检查采样范围、顺序和窗口上界。无效时间降级为窗口级证据，描述仍保留。没有标出实体的句子仍参与问答。
+3. **防循环。** 持续状态只描述一次，重复动作优先给出有证据支持的次数和时间。仅在视觉提取时周期性检查已生成的完整行。1–4 行的模式连续出现至少三轮、覆盖至少六行时，可提前停止生成。写入前再次检查，保留一轮和其他独立信息，标明次数不确定。不同时间的相同动作不会因文字相同被合并。此规则可能压缩没有独立时间证据的真实重复，也无法检测所有改写式循环。
+4. **跨窗关联。** 每条自然语言观察分配独立的 `V` 编号。对模型用花括号标出的主要对象，程序按类别、颜色、可见编号和描述检索历史轨迹。每窗至多一次纯文本调用，批量判断是否同一对象。前窗末 5 秒和当前窗首 5 秒的观察才允许标记为同一事件的延续。相同物体上的不同动作仍是独立记录。关联结果不能覆盖原始描述。
+5. **答题。** 提问时才加入题目和选项。模型读取按时间排列的全部事件。举例来说，下面的 V2 为 V1 补充标签信息，V3 是同一物体上的新动作。
 
-`predictions.jsonl` 中的 `state_table` 保存最新状态和证据引用，`event_log` 保存观察、事件、更新和修订。`segments` 记录每段检索到的日志 ID、复用的观察，以及重试后仍未通过校验的阶段。`observed_at` 是原始观察时间范围，`written_at` 是写入记忆时已处理到的时间。准确率仍写入 `metrics.json`。
+```text
+[0-30s]
+V1 ~28s: Lifts a white box from the shelf.
+[30-60s]
+V2 ~31s (continues V1): Turns the white box to reveal the Oral-B label.
+V3 ~43s (same item as V1): Returns the white box to the shelf.
+```
+
+`--memory-max-new-tokens` 控制每窗视觉输出上限，默认 224。`--history-top-k` 控制每项的历史候选数，默认 6，支持 1–26。`--max-new-tokens` 仍单独控制最终答案。运行版本、模型和预算写入 `metrics.json`。
+
+### 缓存与中断恢复
+
+`--window-cache-dir` 可选，缓存独立视觉窗口的原始文本、局部采样时间及循环停止标记，不缓存视频、题目、标准答案或跨窗判断。缓存键包含模型、检查点路径或名称、提取版本与提示、视频路径、大小、修改时间、窗口起止和输出预算。若原路径下的权重被替换，请换缓存目录。
+
+若运行中断，保持相同缓存目录，换一个新的 `--output-dir` 再运行。已缓存窗口会跳过视频采样和视觉推理，关联、问答和评分会重新执行。旧输出目录不被覆盖。比较速度时请使用空缓存，或同时报告命中数。
+
+### 评测文件与指标
+
+- `predictions.jsonl` 保存题目信息、答案、评分和每题的 `memory_stats`。
+- `memories.jsonl` 保存实际送入最终问答的记忆文本，按 `index` 关联。未调用模型的题目没有记忆记录。
+- `metrics.json` 在完整运行后发布。除准确率外，`memory.totals` 和 `memory.mean_per_question` 按实际生成记忆的题目汇总。先检查 `loop_window_rate`（疑似循环窗占比）、`token_limit_rate`（达到视觉输出上限的窗口占比）、`timed_event_rate`（有效时间覆盖率）和 `marked_event_rate`（带主要对象标记的事件比例）。
+- `--save-debug` 额外写入 `debug.jsonl`，包含各窗原始视觉回复、命中情况、循环诊断、匹配候选和模型选择。
+
+| 每题统计 | 含义 |
+|---|---|
+| `visual_calls`、`cache_hits`、`match_calls` | 实际视觉调用、窗口缓存命中、纯文本关联调用，不含最终作答 |
+| `sample_seconds`、`visual_seconds`、`link_seconds` | 采样、视觉生成、检索与关联耗时 |
+| `memory_seconds`、`bytes` | 记忆总耗时（含首次加载与缓存读写，不含最终问答）和实际记忆文本的 UTF-8 字节数 |
+| `loop_windows`、`early_stops`、`loop_lines_removed` | 疑似循环窗口数、触发提前停止的窗口数、压缩的行数，包含缓存来源的诊断 |
+| `token_limit_windows` | 视觉回复长度达到 token 预算的窗口数，用于排查可能的截断，并不保证每个窗口都丢失了内容 |
+| `events`、`timed_events`、`invalid_times`、`empty_windows` | 保留记录数、有有效局部时间的记录数、时间无效数、空窗数 |
+| `linked_events`、`continuations` | 关联到更早观察的事件数，其中标记为同一事件延续的数量 |
+| `new_tracks`、`auto_links`、`model_links`、`uncertain`、`invalid_choices` | 新建、程序关联、模型关联、未确认和无效选择次数。关联数量不能替代语义正确性评估 |

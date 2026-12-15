@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 import json
 import math
@@ -11,6 +12,7 @@ from pathlib import Path
 import re
 from string import ascii_uppercase
 import unicodedata
+from typing import TextIO
 
 from .dataset import read_annotations, select_questions, video_member
 
@@ -22,6 +24,8 @@ Answer = tuple[str, ...] | bool | int | None
 class Prediction:
     answer: str
     details: dict[str, object]
+    memory: str | None = None
+    debug: list[dict] | None = None
 
 
 Predict = Callable[[Path, float, str], str | Prediction]
@@ -194,6 +198,11 @@ def summarize(counts: Counter) -> dict:
     }
 
 
+def _write_record(stream: TextIO, record: dict) -> None:
+    stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n")
+    stream.flush()
+
+
 def evaluate(questions: list[Question], predict: Predict, output_dir: Path, *, settings: dict) -> dict:
     """Write per-question predictions and publish accuracy only after a complete run."""
     output_dir.mkdir(parents=True, exist_ok=False)
@@ -201,7 +210,11 @@ def evaluate(questions: list[Question], predict: Predict, output_dir: Path, *, s
     by_category: dict[str, Counter] = defaultdict(Counter)
     by_task: dict[str, dict[str, Counter]] = defaultdict(lambda: defaultdict(Counter))
 
-    with (output_dir / "predictions.jsonl").open("w", encoding="utf-8") as stream:
+    memory_totals = Counter()
+    memory_count = 0
+    with ExitStack() as files:
+        stream = files.enter_context((output_dir / "predictions.jsonl").open("w", encoding="utf-8"))
+        memory_stream = debug_stream = None
         for item in questions:
             raw = None
             predicted = None
@@ -218,6 +231,20 @@ def evaluate(questions: list[Question], predict: Predict, output_dir: Path, *, s
                 if isinstance(response, Prediction):
                     raw = response.answer
                     details = response.details
+                    # Sidecars use the question index, since excluded rows never invoke the model.
+                    reference = {"index": item.index, "source_id": item.source_id}
+                    if response.memory is not None:
+                        if memory_stream is None:
+                            memory_stream = files.enter_context(
+                                (output_dir / "memories.jsonl").open("w", encoding="utf-8")
+                            )
+                        _write_record(memory_stream, {**reference, "memory": response.memory})
+                        memory_totals.update(details.get("memory_stats", {}))
+                        memory_count += 1
+                    if response.debug is not None:
+                        if debug_stream is None:
+                            debug_stream = files.enter_context((output_dir / "debug.jsonl").open("w", encoding="utf-8"))
+                        _write_record(debug_stream, {**reference, "windows": response.debug})
                 else:
                     raw = response
                 predicted = parse_answer(item.kind, raw, item.options)
@@ -240,8 +267,7 @@ def evaluate(questions: list[Question], predict: Predict, output_dir: Path, *, s
                 "raw_response": raw,
                 "status": status,
             }
-            stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
-            stream.flush()
+            _write_record(stream, record)
             overall[status] += 1
             by_category[item.category][status] += 1
             by_task[item.category][item.task][status] += 1
@@ -257,6 +283,19 @@ def evaluate(questions: list[Question], predict: Predict, output_dir: Path, *, s
             for category, tasks in by_task.items()
         },
     }
+    if memory_count:
+        report["memory"] = {
+            "questions": memory_count,
+            "totals": dict(memory_totals),
+            "mean_per_question": {key: round(value / memory_count, 4) for key, value in memory_totals.items()},
+        }
+        windows = memory_totals["visual_calls"] + memory_totals["cache_hits"]
+        if windows:
+            report["memory"]["loop_window_rate"] = memory_totals["loop_windows"] / windows
+            report["memory"]["token_limit_rate"] = memory_totals["token_limit_windows"] / windows
+        if memory_totals["events"]:
+            report["memory"]["timed_event_rate"] = memory_totals["timed_events"] / memory_totals["events"]
+            report["memory"]["marked_event_rate"] = memory_totals["marked_events"] / memory_totals["events"]
     temporary = output_dir / ".metrics.json.part"
     try:
         temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
